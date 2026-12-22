@@ -201,6 +201,110 @@ _ALGO_FILE_MAP = {
     "SVC":                  "svc",
 }
 
+def _build_classifier_pipeline(algorithm: str):
+    """
+    Train a single TF-IDF classification pipeline and target LabelEncoder
+    using the current environment's scikit-learn version.
+    Used automatically as a fallback if a cached .joblib file is missing
+    or incompatible across scikit-learn versions.
+    """
+    from sklearn.model_selection import train_test_split
+    from sklearn.preprocessing import LabelEncoder
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.tree import DecisionTreeClassifier
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.neighbors import KNeighborsClassifier
+    from sklearn.svm import SVC
+    from sklearn.pipeline import Pipeline
+
+    algo_builders = {
+        "Logistic Regression": lambda: LogisticRegression(max_iter=2000, class_weight="balanced"),
+        "Decision Tree": lambda: DecisionTreeClassifier(random_state=42, class_weight="balanced"),
+        "Random Forest": lambda: RandomForestClassifier(random_state=42, class_weight="balanced"),
+        "KNN": lambda: KNeighborsClassifier(),
+        "SVC": lambda: SVC(class_weight="balanced"),
+    }
+
+    df = _load_dataset()
+    df.dropna(subset=["product_rating"], inplace=True)
+    for col in ["total_reviews", "purchased_last_month", "discounted_price", "original_price", "discount_percentage"]:
+        if col in df.columns:
+            df[col] = df[col].fillna(df[col].median())
+    df.reset_index(drop=True, inplace=True)
+
+    df["rating_class"] = df["product_rating"].apply(
+        lambda r: "Recommended" if r >= 4.5 else "Not Recommended"
+    )
+    df["combined_text"] = (
+        df["product_title"].astype(str) + " " +
+        df["product_category"].astype(str) + " " +
+        df["is_best_seller"].astype(str) + " " +
+        df["is_sponsored"].astype(str) + " " +
+        df["has_coupon"].astype(str)
+    )
+
+    rating_encoder = LabelEncoder()
+    y = rating_encoder.fit_transform(df["rating_class"].astype(str))
+    encoders = {"rating_encoder": rating_encoder}
+
+    X_train_text, _, y_train, _ = train_test_split(
+        df["combined_text"], y, test_size=0.2, random_state=42, stratify=y
+    )
+
+    pipeline = Pipeline([
+        ("tfidf", TfidfVectorizer(stop_words="english", max_features=5000)),
+        ("clf", algo_builders[algorithm]()),
+    ])
+    pipeline.fit(X_train_text, y_train)
+
+    model_filename = _ALGO_FILE_MAP[algorithm]
+    try:
+        joblib.dump(encoders, os.path.join(MODELS_CACHE_DIR, "encoders.joblib"), compress=9)
+        joblib.dump(pipeline, os.path.join(MODELS_CACHE_DIR, f"clf_{model_filename}.joblib"), compress=9)
+    except Exception:
+        pass
+
+    return pipeline, encoders
+
+
+def _load_classifier_and_encoders(algorithm: str):
+    """
+    Load a classification pipeline and target encoder from RAM cache or disk,
+    automatically rebuilding them if missing or incompatible with the current
+    scikit-learn version.
+    """
+    cache_key = f"clf::{algorithm}"
+    if cache_key in _cache and "encoders" in _cache:
+        return _cache[cache_key], _cache["encoders"]
+
+    model_filename = _ALGO_FILE_MAP[algorithm]
+    model_path = os.path.join(MODELS_CACHE_DIR, f"clf_{model_filename}.joblib")
+    encoders_path = os.path.join(MODELS_CACHE_DIR, "encoders.joblib")
+
+    pipeline = None
+    encoders = None
+
+    if os.path.exists(encoders_path):
+        try:
+            encoders = joblib.load(encoders_path)
+        except Exception:
+            encoders = None
+
+    if os.path.exists(model_path):
+        try:
+            pipeline = joblib.load(model_path)
+        except Exception:
+            pipeline = None
+
+    if pipeline is None or encoders is None:
+        pipeline, encoders = _build_classifier_pipeline(algorithm)
+
+    _cache[cache_key] = pipeline
+    _cache["encoders"] = encoders
+    return pipeline, encoders
+
+
 def predict_recommendation_status(
     total_reviews: float,
     purchased_last_month: float,
@@ -221,25 +325,13 @@ def predict_recommendation_status(
     # Build combined text (same schema as training)
     combined_text = f"{product_title} {product_category} {is_best_seller} {is_sponsored} {has_coupon}"
 
-    # Resolve filename for the algorithm
-    model_filename = _ALGO_FILE_MAP.get(algorithm)
-    if model_filename is None:
+    # Validate algorithm name
+    if algorithm not in _ALGO_FILE_MAP:
         raise ValueError(f"Unknown algorithm: {algorithm}. Valid options: {list(_ALGO_FILE_MAP.keys())}")
 
-    model_path = os.path.join(MODELS_CACHE_DIR, f"clf_{model_filename}.joblib")
-    if not os.path.exists(model_path):
-        raise FileNotFoundError(
-            f"Model for '{algorithm}' not found at {model_path}. Run train_models.py first."
-        )
+    # Load encoders and TF-IDF pipeline (auto-rebuilds if incompatible/missing)
+    pipeline, encoders = _load_classifier_and_encoders(algorithm)
 
-    # Load encoders for label inverse transform
-    encoders_path = os.path.join(MODELS_CACHE_DIR, "encoders.joblib")
-    if not os.path.exists(encoders_path):
-        raise FileNotFoundError("Encoders not found in cache. Run train_models.py first.")
-    encoders = joblib.load(encoders_path)
-
-    # Load the TF-IDF pipeline and predict
-    pipeline = joblib.load(model_path)
     prediction = pipeline.predict([combined_text])[0]
     label = encoders["rating_encoder"].inverse_transform([prediction])[0]
 
